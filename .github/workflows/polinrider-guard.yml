@@ -4,7 +4,8 @@
 #  2) infected FORCE-push (the malware's `--amend` + `push -uf`): puts the branch back to the pre-push SHA — the push is undone
 #  3) infected normal push: strips the payload / deletes artifacts and pushes a clean commit on top
 #  4) logs WHO pushed (authenticated account) vs WHOSE NAME is on the commit (a mismatch = forged commit), force-push flag, pre-push SHA
-#  5) records everything in an issue labelled `polinrider-guard`; the check fails while the tree is infected
+#  5) fails the run (red check + summary). GitHub emails a failed run only to the account that pushed,
+#     so watchers are not spammed. Central log: the polinrider-monitor repo.
 # If the repo is public or on a paid plan, add the ruleset too (block force pushes) — then the push is rejected before it even lands.
 name: PolinRider guard
 on:
@@ -16,7 +17,6 @@ on:
   # monitor does the periodic all-branch sweep.
 permissions:
   contents: write
-  issues: write
 concurrency:
   group: polinrider-${{ github.ref }}
   cancel-in-progress: false
@@ -113,36 +113,21 @@ jobs:
             if [ -s /tmp/who.txt ]; then echo '```'; cat /tmp/who.txt; echo '```'; fi
           } >> "$GITHUB_STEP_SUMMARY" || true
           exit 0
-      - name: Record evidence in an issue
+      - name: Alert (fails the run; GitHub emails only the account that pushed, not the repo's watchers)
         if: steps.scan.outputs.infected == 'true' || steps.who.outputs.forced == 'true' || steps.who.outputs.mismatch == 'true'
-        uses: actions/github-script@v7
         env:
-          REPORT: ${{ steps.scan.outputs.report }}
-          HEAL: ${{ steps.heal.outputs.heal_report }}
-          HEALED: ${{ steps.revert.outputs.reverted == 'true' && 'force-push reverted to before_sha' || steps.heal.outputs.healed }}
-          META: ${{ steps.who.outputs.meta }}
           INFECTED: ${{ steps.scan.outputs.infected }}
           FORCED: ${{ steps.who.outputs.forced }}
-        with:
-          script: |
-            const {owner, repo} = context.repo;
-            const kind = process.env.INFECTED === 'true' ? 'INFECTED PUSH' : (process.env.FORCED === 'true' ? 'FORCE PUSH' : 'FORGED-IDENTITY PUSH');
-            const healed = process.env.HEALED;
-            const body = [`### ${kind} — ${new Date().toISOString()}`, '',
-              'Push metadata (recorded by GitHub, cannot be faked by the pushing machine):', '```', process.env.META || '(not a push event)', '```',
-              'Scan:', '```', process.env.REPORT, '```',
-              healed ? `Auto-heal: **${healed}**` : '', healed ? '```' : '', healed ? process.env.HEAL : '', healed ? '```' : '',
-              `Run: ${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`, '',
-              '**The machine that pushed this is infected.** Tell that person to clean their PC (npm/lib/cli.js, VS Code/Cursor main.js, temp_auto_push.bat) and rotate their GitHub token. `before_sha` is the branch tip before this push if a manual restore is needed.'].filter(l => l !== '').join('\n');
-            const label = 'polinrider-guard';
-            try { await github.rest.issues.createLabel({owner, repo, name: label, color: 'b60205', description: 'PolinRider guard evidence'}); } catch (e) {}
-            const open = await github.rest.issues.listForRepo({owner, repo, labels: label, state: 'open', per_page: 1});
-            if (open.data.length) { await github.rest.issues.createComment({owner, repo, issue_number: open.data[0].number, body}); }
-            else { await github.rest.issues.create({owner, repo, title: `🚨 PolinRider guard: ${kind}`, labels: [label], body}); }
+          SENDER: ${{ github.event.sender.login }}
+          HEALED: ${{ steps.revert.outputs.reverted == 'true' && 'force-push reverted to before_sha' || steps.heal.outputs.healed }}
+        run: |
+          if [ "$INFECTED" = "true" ]; then kind="INFECTED PUSH"; elif [ "$FORCED" = "true" ]; then kind="FORCE PUSH"; else kind="FORGED-IDENTITY PUSH"; fi
+          echo "::error::PolinRider guard: $kind by @$SENDER (auto-heal: ${HEALED:-none}). Details in this run's summary."
+          exit 1
       - name: Fail while infected
         if: steps.scan.outputs.infected == 'true' && steps.heal.outputs.healed != 'true' && steps.revert.outputs.reverted != 'true'
         env:
           HEALED: ${{ steps.heal.outputs.healed }}
         run: |
-          echo "::error::PolinRider payload in this tree (auto-heal result: ${HEALED:-not attempted}) — see the issue labelled polinrider-guard"
+          echo "::error::PolinRider payload in this tree (auto-heal result: ${HEALED:-not attempted}) — see the run summary"
           exit 1
